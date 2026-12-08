@@ -1,0 +1,188 @@
+#!/bin/bash
+#
+# resubmit-aborted: find the tasks of the spectral nudging suite that are in
+# 'abort' state and submit them again with Maestro.
+#
+# Usage: resubmit-aborted [options]
+#   -e EXP     experiment home (default: ${SEQ_EXP_HOME}, else the directory of this script)
+#   -d DATE    only this date (YYYYMMDDHH or YYYYMMDDHHMMSS); default: every date found
+#   -n NODE    only aborts under this node (default: /main/spectralnudging)
+#   -i         ignore dependencies when submitting (maestro -i); default: keep them
+#   -y         submit without asking for confirmation
+#   -l         list the aborted tasks and the commands, submit nothing
+#   -h         show this help
+#
+# How it works
+#   Maestro leaves a file '<node>[.+<index>...].abort.stop' in
+#   ${EXP}/sequencing/status/<date>/ for every node currently in abort.
+#   Containers (modules, families, loops) also get one when a child aborts;
+#   resubmitting them would rerun everything inside, so only nodes of type
+#   Task and NpassTask are kept. Loop and NPASS indices in the file name are
+#   matched with the enclosing Loop/NpassTask/Switch nodes to build the
+#   'maestro -l' argument.
+#
+#   By default dependencies are kept: a task whose upstream node is not done
+#   yet (for example 'post_gem' while 'gem/Sortie' is also being rerun) waits
+#   for it instead of starting right away. Use -i only if you know the
+#   inputs are already there.
+
+set -euo pipefail
+
+usage() { sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'; }
+
+exp=${SEQ_EXP_HOME:-}
+only_date=
+prefix=/main/spectralnudging
+ignore_deps=no
+assume_yes=no
+list_only=no
+
+while getopts "e:d:n:iylh" opt; do
+    case ${opt} in
+        e) exp=${OPTARG} ;;
+        d) only_date=${OPTARG} ;;
+        n) prefix=${OPTARG} ;;
+        i) ignore_deps=yes ;;
+        y) assume_yes=yes ;;
+        l) list_only=yes ;;
+        h) usage; exit 0 ;;
+        *) usage >&2; exit 1 ;;
+    esac
+done
+
+if [ -z "${exp}" ]; then
+    exp=$(cd "$(dirname "$0")" && pwd -P)
+fi
+if [ ! -d "${exp}/sequencing/status" ]; then
+    echo "No '${exp}/sequencing/status' directory: is '${exp}' the experiment home? Use -e." >&2
+    exit 1
+fi
+export SEQ_EXP_HOME=${exp}
+
+for tool in maestro nodeinfo; do
+    if ! command -v ${tool} >/dev/null 2>&1; then
+        echo "'${tool}' is not in PATH: load Maestro first (the same SSM domain as the suite)." >&2
+        exit 1
+    fi
+done
+
+## Normalise the date to the 14 characters used by Maestro
+if [ -n "${only_date}" ]; then
+    case ${#only_date} in
+        10) only_date=${only_date}0000 ;;
+        14) ;;
+        *) echo "Date '${only_date}' must have 10 or 14 digits." >&2; exit 1 ;;
+    esac
+fi
+prefix=/${prefix#/}
+prefix=${prefix%/}
+
+## Cache of node types so each node is asked to 'nodeinfo' only once
+declare -A node_type
+get_type() {
+    local node=$1
+    if [ -z "${node_type[${node}]+x}" ]; then
+        node_type[${node}]=$(nodeinfo -n "${node}" -f type 2>/dev/null | sed -n 's/^node\.type=//p' | head -1)
+    fi
+    echo "${node_type[${node}]}"
+}
+
+## Build the '-l' argument from the node path and the indices of the status file
+loop_args() {
+    local node=$1 ext=$2
+    local -a indices loops
+    local path= part
+    IFS='+' read -r -a indices <<< "${ext}"
+    for part in ${node//\// }; do
+        path=${path}/${part}
+        case $(get_type "${path}") in
+            Loop|NpassTask|Switch|ForEach) loops+=("${part}") ;;
+        esac
+    done
+    if [ ${#indices[@]} -ne ${#loops[@]} ]; then
+        echo "MISMATCH"
+        return
+    fi
+    local i out=
+    for i in "${!loops[@]}"; do
+        out=${out:+${out},}${loops[$i]}=${indices[$i]}
+    done
+    echo "${out}"
+}
+
+status_root=${exp}/sequencing/status
+if [ -n "${only_date}" ]; then
+    dates=${only_date}
+else
+    dates=$(ls -1 "${status_root}" | grep -E '^[0-9]{14}$' | sort || true)
+fi
+
+declare -a cmd_list label_list
+for date in ${dates}; do
+    dir=${status_root}/${date}
+    [ -d "${dir}${prefix}" ] || continue
+    while IFS= read -r file; do
+        rel=${file#"${dir}"}
+        rel=/${rel##/}
+        rel=${rel//\/\//\/}
+        base=${rel%.abort.stop}
+        node=${base%%.+*}
+        ext=
+        [ "${node}" != "${base}" ] && ext=${base#"${node}".+}
+
+        case $(get_type "${node}") in
+            Task|NpassTask) ;;
+            "") echo "skip ${node} (${date}): unknown to nodeinfo" >&2; continue ;;
+            *)  continue ;;  ## containers
+        esac
+
+        cmd=(maestro -n "${node}" -s submit -d "${date}")
+        label="${date}  ${node}"
+        if [ -n "${ext}" ]; then
+            largs=$(loop_args "${node}" "${ext}")
+            if [ "${largs}" = MISMATCH ]; then
+                echo "skip ${node} (${date}): cannot match index '${ext}' to its loops" >&2
+                continue
+            fi
+            cmd+=(-l "${largs}")
+            label="${label}  [${largs}]"
+        fi
+        [ "${ignore_deps}" = yes ] && cmd+=(-i)
+
+        cmd_list+=("$(printf '%q ' "${cmd[@]}")")
+        label_list+=("${label}")
+    done < <(find "${dir}${prefix}" -name '*.abort.stop' -type f | sort)
+done
+
+if [ ${#cmd_list[@]} -eq 0 ]; then
+    echo "No aborted task under ${prefix} in ${exp}."
+    exit 0
+fi
+
+echo "Aborted tasks under ${prefix}:"
+printf '  %s\n' "${label_list[@]}"
+echo
+echo "Commands:"
+printf '  %s\n' "${cmd_list[@]}"
+echo
+
+[ "${list_only}" = yes ] && exit 0
+
+if [ "${assume_yes}" != yes ]; then
+    read -r -p "Submit these ${#cmd_list[@]} task(s)? [y/N] " answer
+    case ${answer} in
+        y|Y|yes|YES) ;;
+        *) echo "Nothing submitted."; exit 0 ;;
+    esac
+fi
+
+failed=0
+for cmd in "${cmd_list[@]}"; do
+    echo "+ ${cmd}"
+    eval "${cmd}" || { echo "  -> submission failed" >&2; failed=$((failed+1)); }
+done
+
+if [ ${failed} -gt 0 ]; then
+    echo "${failed} submission(s) failed." >&2
+    exit 1
+fi
