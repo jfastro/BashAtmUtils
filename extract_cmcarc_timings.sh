@@ -18,6 +18,14 @@
 # A second experiment can be given with -d (and -O for where its archives are
 # extracted); both are then shown in the same figure, in different colours.
 #
+# Common dates: each run's date is the YYYYMMDDhhmmss stamp (or YYYYMMDDhh)
+# in its Runmod file name, e.g. Runmod.+000.success.20250623120000.00:44:28,
+# or else in the name of the archive it came from. With two experiments, the
+# statistics use only the dates that have a usable timing table in both, so a
+# date missing from one directory is left out of the other one too (the dates
+# dropped are listed). Several runs of the same date are all kept. Use -A to
+# use every file instead.
+#
 # A Runmod listing can hold several "OMP_TIMINGS ON PE #0" tables (one for the
 # model, one for each I/O server). -T picks the table by its first task.
 #
@@ -52,6 +60,8 @@
 #   -N COUNT    show only the COUNT tasks with the largest average wall clock
 #               time in the figure, largest first (implies -t; with two
 #               experiments a task ranks by the larger of its two averages)
+#   -A          with -d: use all files, not only the dates common to both
+#               experiments
 #   -m          show the median of each task instead of the mean; error bars
 #               then span the interquartile range (25th to 75th percentile)
 #   -s          also open the chart in a window
@@ -76,15 +86,16 @@ SHOW=0
 PE_NUM=0
 WALL_COL='max'
 STAT='mean'
+ALL_DATES=0
 NO_CHART=0
 PYTHON="${PYTHON:-python}"
 
 # Line that starts each timing table (matched as plain text, anywhere in the line)
 MARKER='__________________OMP_TIMINGS ON PE #0_________________________'
 
-usage() { sed -n '3,63p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '3,73p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
-while getopts ":T:P:w:p:o:d:O:g:N:tmsnh" opt; do
+while getopts ":T:P:w:p:o:d:O:g:N:tAmsnh" opt; do
     case "$opt" in
         T) TABLE_TASK="$OPTARG" ;;
         P) PE_NUM="$OPTARG" ;;
@@ -96,6 +107,7 @@ while getopts ":T:P:w:p:o:d:O:g:N:tmsnh" opt; do
         g) CHART="$OPTARG" ;;
         t) SORT_BY_TIME=1 ;;
         N) TOP_N="$OPTARG" ;;
+        A) ALL_DATES=1 ;;
         m) STAT='median' ;;
         s) SHOW=1 ;;
         n) NO_CHART=1 ;;
@@ -430,6 +442,7 @@ else
     TOP_N="$TOP_N" SHOW="$SHOW" CHART="$CHART" STAT="$STAT" \
     PE_NUM="$PE_NUM" WALL_COL="$WALL_COL" \
     SRC_DIR="$SRC_DIR" SRC_DIR2="$SRC_DIR2" MODE1="$MODE1" MODE2="$MODE2" \
+    OUTDIR="$OUTDIR" OUTDIR2="$OUTDIR2" ALL_DATES="$ALL_DATES" \
     "$PYTHON" - "${args[@]}" <<'PYEOF'
 import os
 import re
@@ -558,12 +571,12 @@ def parse(path):
 
 
 def load(paths):
-    """Parsed rows of every file that has the wanted table."""
+    """[(path, rows)] of every file that has the wanted table."""
     per_file = []
     for path in paths:
         rows, section, firsts = parse(path)
         if rows:
-            per_file.append(rows)
+            per_file.append((path, rows))
         elif any(f != "?" for f in firsts):
             print(f"  (no table starting with {TABLE_TASK} could be read from "
                   f"{path}; tables found start with: {', '.join(firsts)})",
@@ -630,21 +643,102 @@ def add_plotted(e):
         e["lo"] = e["hi"] = e["std"]
 
 
+# --- run dates ----------------------------------------------------------------
+ALL_DATES = os.environ.get("ALL_DATES") == "1"
+OUT_DIRS = [os.environ.get("OUTDIR", ""), os.environ.get("OUTDIR2", "")]
+DATE14 = re.compile(r"(?<!\d)(\d{14})(?!\d)")      # YYYYMMDDhhmmss
+DATE10 = re.compile(r"(?<!\d)(\d{10})(?!\d)")      # YYYYMMDDhh
+
+
+def plausible(stamp):
+    y, mo, d, h = int(stamp[:4]), int(stamp[4:6]), int(stamp[6:8]), int(stamp[8:10])
+    return 1900 <= y <= 2200 and 1 <= mo <= 12 and 1 <= d <= 31 and h <= 23
+
+
+def run_date(path, roots):
+    """YYYYMMDDhhmmss of a run, from the Runmod file name or, failing that,
+    from the folders between it and the experiment's input/output directory
+    (the archive's folder); None if there is no date stamp."""
+    rel = path
+    for root in sorted((r for r in roots if r), key=len, reverse=True):
+        if path.startswith(root.rstrip("/") + "/"):
+            rel = path[len(root.rstrip("/")) + 1:]
+            break
+    for part in reversed(rel.split("/")):          # file name first
+        for rx, pad in ((DATE14, ""), (DATE10, "0000")):
+            for m in rx.finditer(part):
+                if plausible(m.group(1)):
+                    return m.group(1) + pad
+    return None
+
+
+def show_date(stamp):
+    """20250623120000 -> 2025-06-23 12:00 (seconds only when not zero)."""
+    out = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]} {stamp[8:10]}:{stamp[10:12]}"
+    return out + (f":{stamp[12:14]}" if stamp[12:14] != "00" else "")
+
+
+def show_dates(stamps, limit=12):
+    stamps = sorted(stamps)
+    text = ", ".join(show_date(d) for d in stamps[:limit])
+    return text + (f", ... ({len(stamps)} in all)" if len(stamps) > limit else "")
+
+
 # --- read the experiments -------------------------------------------------
 args = sys.argv[1:]
 groups = ([args[:args.index(SEPARATOR)], args[args.index(SEPARATOR) + 1:]]
           if SEPARATOR in args else [args])
-exps = []
-for src_dir, paths in zip(SRC_DIRS, groups):
+loaded = []
+for i, (src_dir, paths) in enumerate(zip(SRC_DIRS, groups)):
     per_file = load(paths)
     if not per_file:
         print(f"No task timings could be parsed for {src_dir}; no chart.",
               file=sys.stderr)
         sys.exit(1)
-    exps.append(summarise(src_dir, per_file))
-    exps[-1]["kind"] = KINDS[len(exps) - 1]
+    roots = [src_dir, OUT_DIRS[i]]
+    loaded.append([(path, rows, run_date(path, roots)) for path, rows in per_file])
+two = len(loaded) == 2
+
+# With two experiments, keep only the dates present in both
+date_note = ""
+if two and not ALL_DATES:
+    dated = [[f for f in files if f[2]] for files in loaded]
+    if not any(dated):
+        print("Note: no YYYYMMDDhhmmss date stamp in the Runmod file or archive "
+              "names, so dates cannot be matched; all files are used.\n")
+    else:
+        for i, files in enumerate(loaded):
+            undated = [f[0] for f in files if not f[2]]
+            if undated:
+                print(f"Note: experiment {i + 1}: no date stamp in the name of "
+                      f"{len(undated)} file(s); left out:")
+                for path in undated:
+                    print(f"    {path}")
+        date_sets = [set(f[2] for f in files) for files in dated]
+        common = date_sets[0] & date_sets[1]
+        if not common:
+            print("No date is common to both experiments; no chart.", file=sys.stderr)
+            for i, ds in enumerate(date_sets):
+                print(f"  Experiment {i + 1} dates: {show_dates(ds) or 'none'}",
+                      file=sys.stderr)
+            sys.exit(1)
+        print(f"Dates common to both experiments: {len(common)} "
+              f"({show_date(min(common))} to {show_date(max(common))})")
+        for i, ds in enumerate(date_sets):
+            dropped = ds - common
+            if dropped:
+                print(f"  Experiment {i + 1}: left out {len(dropped)} date(s) missing "
+                      f"from the other experiment: {show_dates(dropped)}")
+        print()
+        loaded = [[f for f in files if f[2] in common] for files in dated]
+        date_note = f"{len(common)} common date{'s' if len(common) != 1 else ''}"
+
+exps = []
+for i, (src_dir, files) in enumerate(zip(SRC_DIRS, loaded)):
+    exps.append(summarise(src_dir, [rows for _, rows, _ in files]))
+    exps[-1]["kind"] = KINDS[i]
+    exps[-1]["dates"] = sorted(set(d for _, _, d in files if d))
     add_plotted(exps[-1])
-two = len(exps) == 2
 
 # All tasks, in GEM's tree order: experiment 1's, with each task found only in
 # experiment 2 inserted right after the task that precedes it there
@@ -782,7 +876,7 @@ col_note = (f"{'MaxSec' if WALL_COL == 'max' else 'MinSec'} column"
 if two:
     for i, e in enumerate(exps, 1):
         title.append(f"Exp {i}: {short(e['dir'])} ({count(e['n'], e['kind'])})")
-    notes = ", ".join(x for x in (top_note, col_note, err_note) if x)
+    notes = ", ".join(x for x in (top_note, date_note, col_note, err_note) if x)
 else:
     e = exps[0]
     title.append(f"Input directory: {short(e['dir'], 110)}")
