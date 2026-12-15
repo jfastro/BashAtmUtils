@@ -17,14 +17,25 @@
 #
 # A second experiment can be given with -d (and -O for where its archives are
 # extracted); both are then shown in the same figure, in different colours.
+# Any number of experiments can instead be listed in a text file given with
+# -f, one per line: the input directory, then (optionally) its output
+# directory, separated by spaces or tabs, e.g.
+#     /home/me/runs/snh-b03-ref-e25      /home/me/extracted/ref
+#     /home/me/runs/snh-b03-test-e25     /home/me/extracted/test
+# Blank lines and text after "#" are ignored; a relative path is taken
+# relative to the list file's folder, and ~ means your home folder. Paths
+# cannot contain spaces. The output directory is where that experiment's
+# archives are extracted (default: INPUT/extracted); for a directory of Runmod
+# files it is not needed, except that the first experiment's, if given, holds
+# the chart.
 #
 # Common dates: each run's date is the YYYYMMDDhhmmss stamp (or YYYYMMDDhh)
 # in its Runmod file name, e.g. Runmod.+000.success.20250623120000.00:44:28,
-# or else in the name of the archive it came from. With two experiments, the
-# statistics use only the dates that have a usable timing table in both, so a
-# date missing from one directory is left out of the other one too (the dates
-# dropped are listed). Several runs of the same date are all kept. Use -A to
-# use every file instead.
+# or else in the name of the archive it came from. With several experiments,
+# the statistics use only the dates that have a usable timing table in all of
+# them, so a date missing from one directory is left out of the others too
+# (the dates dropped are listed). Several runs of the same date are all kept.
+# Use -A to use every file instead.
 #
 # A Runmod listing can hold several "OMP_TIMINGS ON PE #0" tables (one for the
 # model, one for each I/O server). -T picks the table by its first task.
@@ -38,8 +49,12 @@
 #
 # Usage:
 #   extract_cmcarc_timings.sh [options] DIRECTORY
+#   extract_cmcarc_timings.sh [options] -f LISTFILE
 #
 #   DIRECTORY   cmcarc archives (matching PATTERN), or Runmod* files
+#   -f LISTFILE text file listing the experiments, one per line: input
+#               directory, then optionally output directory (see above);
+#               replaces DIRECTORY, -o, -d and -O
 #
 #   -T TASK     which timing table to use, given by the first task listed in
 #               it: GEMDM (default), IN-server or OUT-server (case-insensitive)
@@ -58,10 +73,10 @@
 #               files and -o is not given)
 #   -t          sort the bars by time instead of keeping GEM's task tree order
 #   -N COUNT    show only the COUNT tasks with the largest average wall clock
-#               time in the figure, largest first (implies -t; with two
-#               experiments a task ranks by the larger of its two averages)
-#   -A          with -d: use all files, not only the dates common to both
-#               experiments
+#               time in the figure, largest first (implies -t; with several
+#               experiments a task ranks by the largest of its averages)
+#   -A          with several experiments: use all files, not only the dates
+#               common to all of them
 #   -m          show the median of each task instead of the mean; error bars
 #               then span the interquartile range (25th to 75th percentile)
 #   -s          also open the chart in a window
@@ -86,6 +101,7 @@ SHOW=0
 PE_NUM=0
 WALL_COL='max'
 STAT='mean'
+LIST_FILE=''
 ALL_DATES=0
 NO_CHART=0
 PYTHON="${PYTHON:-python}"
@@ -93,9 +109,9 @@ PYTHON="${PYTHON:-python}"
 # Line that starts each timing table (matched as plain text, anywhere in the line)
 MARKER='__________________OMP_TIMINGS ON PE #0_________________________'
 
-usage() { sed -n '3,73p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '3,88p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
-while getopts ":T:P:w:p:o:d:O:g:N:tAmsnh" opt; do
+while getopts ":T:P:w:p:o:d:O:f:g:N:tAmsnh" opt; do
     case "$opt" in
         T) TABLE_TASK="$OPTARG" ;;
         P) PE_NUM="$OPTARG" ;;
@@ -104,6 +120,7 @@ while getopts ":T:P:w:p:o:d:O:g:N:tAmsnh" opt; do
         o) OUTDIR="$OPTARG" ;;
         d) SRC_DIR2="$OPTARG" ;;
         O) OUTDIR2="$OPTARG" ;;
+        f) LIST_FILE="$OPTARG" ;;
         g) CHART="$OPTARG" ;;
         t) SORT_BY_TIME=1 ;;
         N) TOP_N="$OPTARG" ;;
@@ -118,21 +135,76 @@ while getopts ":T:P:w:p:o:d:O:g:N:tAmsnh" opt; do
 done
 shift $((OPTIND - 1))
 
-[ $# -eq 1 ] || usage 1
-SRC_DIR="$1"
+# --- the experiments: input directory and output directory of each ---------
+EXP_SRC=()
+EXP_OUT=()
 
-if [ ! -d "$SRC_DIR" ]; then
-    echo "Error: '$SRC_DIR' is not a directory." >&2
-    exit 1
+# list_path PATH: absolute form of a path read from the list file
+list_path() {
+    case "$1" in
+        /*)    printf '%s\n' "$1" ;;
+        "~")   printf '%s\n' "$HOME" ;;
+        "~/"*) printf '%s\n' "$HOME/${1#\~/}" ;;
+        *)     printf '%s\n' "$LIST_BASE/$1" ;;
+    esac
+}
+
+if [ -n "$LIST_FILE" ]; then
+    if [ $# -ne 0 ] || [ -n "$SRC_DIR2$OUTDIR$OUTDIR2" ]; then
+        echo "Error: with -f, all directories come from the list file;" \
+             "give no DIRECTORY argument and no -o, -d or -O." >&2
+        exit 1
+    fi
+    if [ ! -f "$LIST_FILE" ]; then
+        echo "Error: list file '$LIST_FILE' not found." >&2
+        exit 1
+    fi
+    LIST_BASE="$(cd "$(dirname "$LIST_FILE")" && pwd)"
+    CR="$(printf '\r')"
+    lineno=0
+    set -f                                  # no globbing while splitting lines
+    while IFS= read -r line || [ -n "$line" ]; do
+        lineno=$((lineno + 1))
+        line="${line%%#*}"                  # comment
+        line="${line//$CR/}"                # Windows line ending
+        set -- $line
+        [ $# -eq 0 ] && continue
+        if [ $# -gt 2 ]; then
+            echo "Error: $LIST_FILE line $lineno: expected 'INPUT_DIR [OUTPUT_DIR]'" \
+                 "but found $# columns (paths with spaces are not supported)." >&2
+            exit 1
+        fi
+        EXP_SRC+=("$(list_path "$1")")
+        if [ $# -eq 2 ]; then EXP_OUT+=("$(list_path "$2")"); else EXP_OUT+=(""); fi
+    done < "$LIST_FILE"
+    set +f
+    if [ "${#EXP_SRC[@]}" -eq 0 ]; then
+        echo "Error: no directory listed in $LIST_FILE." >&2
+        exit 1
+    fi
+else
+    [ $# -eq 1 ] || usage 1
+    if [ -n "$OUTDIR2" ] && [ -z "$SRC_DIR2" ]; then
+        echo "Error: -O is the output directory of the second experiment; it needs -d DIR2." >&2
+        exit 1
+    fi
+    EXP_SRC=("$1")
+    EXP_OUT=("$OUTDIR")
+    if [ -n "$SRC_DIR2" ]; then
+        EXP_SRC+=("$SRC_DIR2")
+        EXP_OUT+=("$OUTDIR2")
+    fi
 fi
-if [ -n "$SRC_DIR2" ] && [ ! -d "$SRC_DIR2" ]; then
-    echo "Error: '$SRC_DIR2' (-d) is not a directory." >&2
-    exit 1
-fi
-if [ -n "$OUTDIR2" ] && [ -z "$SRC_DIR2" ]; then
-    echo "Error: -O is the output directory of the second experiment; it needs -d DIR2." >&2
-    exit 1
-fi
+N_EXP=${#EXP_SRC[@]}
+
+i=0
+while [ $i -lt $N_EXP ]; do
+    if [ ! -d "${EXP_SRC[$i]}" ]; then
+        echo "Error: '${EXP_SRC[$i]}' is not a directory." >&2
+        exit 1
+    fi
+    i=$((i + 1))
+done
 # Normalise the spelling of the known table names; any other name is accepted
 # as is (matching is case-insensitive) in case GEM adds more tables later.
 case "$(printf '%s' "$TABLE_TASK" | tr '[:upper:]' '[:lower:]')" in
@@ -173,50 +245,55 @@ input_mode() {
     fi
 }
 
-# Absolute paths, so we can cd around safely
-SRC_DIR="$(cd "$SRC_DIR" && pwd)"
-MODE1="$(input_mode "$SRC_DIR")"
-MODE2=''
-if [ -n "$SRC_DIR2" ]; then
-    SRC_DIR2="$(cd "$SRC_DIR2" && pwd)"
-    MODE2="$(input_mode "$SRC_DIR2")"
-fi
-for pair in "$SRC_DIR:$MODE1" "${SRC_DIR2:+$SRC_DIR2:$MODE2}"; do
-    [ -n "$pair" ] || continue
-    if [ "${pair##*:}" = none ]; then
-        echo "Error: ${pair%:*} has no file matching '$PATTERN' and no Runmod* file." >&2
+# Absolute paths, so we can cd around safely; how each experiment is read
+EXP_MODE=()
+any_archives=0
+i=0
+while [ $i -lt $N_EXP ]; do
+    EXP_SRC[$i]="$(cd "${EXP_SRC[$i]}" && pwd)"
+    EXP_MODE[$i]="$(input_mode "${EXP_SRC[$i]}")"
+    if [ "${EXP_MODE[$i]}" = none ]; then
+        echo "Error: ${EXP_SRC[$i]} has no file matching '$PATTERN' and no Runmod* file." >&2
         exit 1
     fi
+    [ "${EXP_MODE[$i]}" = archives ] && any_archives=1
+    i=$((i + 1))
 done
-if [ "$MODE1" = archives ] || [ "$MODE2" = archives ]; then
-    if ! command -v cmcarc >/dev/null 2>&1; then
-        echo "Error: 'cmcarc' not found in PATH." >&2
-        exit 1
-    fi
+if [ "$any_archives" -eq 1 ] && ! command -v cmcarc >/dev/null 2>&1; then
+    echo "Error: 'cmcarc' not found in PATH." >&2
+    exit 1
 fi
 
-# Output directories: needed to extract archives; for Runmod input only made
-# when given (then they just hold the chart)
-if [ "$MODE1" = archives ] || [ -n "$OUTDIR" ]; then
-    [ -n "$OUTDIR" ] || OUTDIR="$SRC_DIR/extracted"
-    mkdir -p "$OUTDIR" || exit 1
-    OUTDIR="$(cd "$OUTDIR" && pwd)"
-fi
-if [ "$MODE2" = archives ]; then
-    [ -n "$OUTDIR2" ] || OUTDIR2="$SRC_DIR2/extracted"
-    mkdir -p "$OUTDIR2" || exit 1
-    OUTDIR2="$(cd "$OUTDIR2" && pwd)"
-    if [ "$MODE1" = archives ] && [ "$OUTDIR2" = "$OUTDIR" ]; then
-        echo "Error: both experiments would be extracted into $OUTDIR;" \
-             "give them different output directories (-o / -O)." >&2
-        exit 1
+# Output directories: needed to extract archives (default INPUT/extracted);
+# for Runmod input only the first experiment's is kept, to hold the chart
+i=0
+while [ $i -lt $N_EXP ]; do
+    out="${EXP_OUT[$i]}"
+    if [ "${EXP_MODE[$i]}" = archives ] || { [ $i -eq 0 ] && [ -n "$out" ]; }; then
+        [ -n "$out" ] || out="${EXP_SRC[$i]}/extracted"
+        mkdir -p "$out" || exit 1
+        out="$(cd "$out" && pwd)"
+        j=0
+        while [ $j -lt $i ]; do
+            if [ "${EXP_MODE[$i]}" = archives ] && [ "${EXP_MODE[$j]}" = archives ] \
+               && [ "${EXP_OUT[$j]}" = "$out" ]; then
+                echo "Error: experiments $((j + 1)) and $((i + 1)) would both be" \
+                     "extracted into $out; give them different output directories." >&2
+                exit 1
+            fi
+            j=$((j + 1))
+        done
+    elif [ -n "$out" ]; then
+        echo "Note: ${EXP_SRC[$i]} holds Runmod files, nothing to extract;" \
+             "its output directory $out is not used." >&2
+        out=''
     fi
-elif [ -n "$OUTDIR2" ]; then
-    echo "Note: $SRC_DIR2 holds Runmod files, nothing to extract; -O is ignored." >&2
-fi
+    EXP_OUT[$i]="$out"
+    i=$((i + 1))
+done
 if [ -z "$CHART" ]; then
-    if [ -n "$OUTDIR" ]; then CHART="$OUTDIR/wallclock_average.png"
-    else CHART="$SRC_DIR/wallclock_average.png"; fi
+    if [ -n "${EXP_OUT[0]}" ]; then CHART="${EXP_OUT[0]}/wallclock_average.png"
+    else CHART="${EXP_SRC[0]}/wallclock_average.png"; fi
 fi
 
 # Print the timing table whose first task is $TABLE_TASK: the marker line,
@@ -391,17 +468,22 @@ process_dir() {
     return 0
 }
 
-if [ -n "$SRC_DIR2" ]; then LABEL1='Experiment 1'; else LABEL1='Input directory'; fi
-
-process_dir "$LABEL1" "$SRC_DIR" "$OUTDIR" || exit 1
-TIMING_FILES1=()
-[ "${#RESULT_FILES[@]}" -gt 0 ] && TIMING_FILES1=("${RESULT_FILES[@]}")
-
-TIMING_FILES2=()
-if [ -n "$SRC_DIR2" ]; then
-    process_dir 'Experiment 2' "$SRC_DIR2" "$OUTDIR2" || exit 1
-    [ "${#RESULT_FILES[@]}" -gt 0 ] && TIMING_FILES2=("${RESULT_FILES[@]}")
-fi
+# Extract / read every experiment. Python gets each experiment's Runmod files
+# after a "--experiment--" separator.
+args=()
+missing_table=''
+i=0
+while [ $i -lt $N_EXP ]; do
+    if [ "$N_EXP" -gt 1 ]; then label="Experiment $((i + 1))"; else label='Input directory'; fi
+    process_dir "$label" "${EXP_SRC[$i]}" "${EXP_OUT[$i]}" || exit 1
+    args+=("--experiment--")
+    if [ "${#RESULT_FILES[@]}" -gt 0 ]; then
+        args+=("${RESULT_FILES[@]}")
+    elif [ -z "$missing_table" ]; then
+        missing_table="${EXP_SRC[$i]}"
+    fi
+    i=$((i + 1))
+done
 
 # ---------------------------------------------------------------------------
 # Average wall clock time per task + bar chart
@@ -413,11 +495,8 @@ no_table() {
 }
 if [ "$NO_CHART" -eq 1 ]; then
     :
-elif [ "${#TIMING_FILES1[@]}" -eq 0 ]; then
-    no_table "$SRC_DIR"
-    chart_status=1
-elif [ -n "$SRC_DIR2" ] && [ "${#TIMING_FILES2[@]}" -eq 0 ]; then
-    no_table "$SRC_DIR2"
+elif [ -n "$missing_table" ]; then
+    no_table "$missing_table"
     chart_status=1
 elif ! command -v "$PYTHON" >/dev/null 2>&1; then
     echo "'$PYTHON' not found; skipping the chart (set PYTHON, e.g." \
@@ -432,17 +511,14 @@ elif ! "$PYTHON" -c 'import matplotlib' >/dev/null 2>&1; then
          "(install it with: $PYTHON -m pip install matplotlib)." >&2
     chart_status=1
 else
-    # Arguments: experiment 1's Runmod files, then (if any) a separator and
-    # experiment 2's Runmod files.
-    args=("${TIMING_FILES1[@]}")
-    if [ -n "$SRC_DIR2" ]; then
-        args+=("--experiment-2--" "${TIMING_FILES2[@]}")
-    fi
+    # one line per experiment (paths cannot contain newlines)
+    join_lines() { local IFS=$'\n'; printf '%s' "$*"; }
     MARKER="$MARKER" TABLE_TASK="$TABLE_TASK" SORT_BY_TIME="$SORT_BY_TIME" \
     TOP_N="$TOP_N" SHOW="$SHOW" CHART="$CHART" STAT="$STAT" \
     PE_NUM="$PE_NUM" WALL_COL="$WALL_COL" \
-    SRC_DIR="$SRC_DIR" SRC_DIR2="$SRC_DIR2" MODE1="$MODE1" MODE2="$MODE2" \
-    OUTDIR="$OUTDIR" OUTDIR2="$OUTDIR2" ALL_DATES="$ALL_DATES" \
+    EXP_COUNT="$N_EXP" EXP_SRC_LIST="$(join_lines "${EXP_SRC[@]}")" \
+    EXP_OUT_LIST="$(join_lines "${EXP_OUT[@]}")" \
+    EXP_MODE_LIST="$(join_lines "${EXP_MODE[@]}")" ALL_DATES="$ALL_DATES" \
     "$PYTHON" - "${args[@]}" <<'PYEOF'
 import os
 import re
@@ -457,13 +533,23 @@ SORT_BY_TIME = os.environ.get("SORT_BY_TIME") == "1"
 TOP_N = int(os.environ["TOP_N"]) if os.environ.get("TOP_N") else None
 SHOW = os.environ.get("SHOW") == "1"
 CHART = os.environ["CHART"]
-SRC_DIRS = [d for d in (os.environ["SRC_DIR"], os.environ.get("SRC_DIR2", "")) if d]
-SEPARATOR = "--experiment-2--"
+N_EXP = int(os.environ["EXP_COUNT"])
+
+
+def env_list(name):
+    """One entry per experiment, from a newline-separated variable."""
+    items = os.environ.get(name, "").split("\n")
+    return (items + [""] * N_EXP)[:N_EXP]
+
+
+SRC_DIRS = env_list("EXP_SRC_LIST")
+OUT_DIRS = env_list("EXP_OUT_LIST")
+MODES = env_list("EXP_MODE_LIST")
+SEPARATOR = "--experiment--"
 MEDIAN = os.environ.get("STAT") == "median"
 STAT_WORD = "median" if MEDIAN else "average"
 # what one run is in each experiment, for the labels
-KINDS = ["Runmod file" if os.environ.get(m) == "runmod" else "cmcarc file"
-         for m in ("MODE1", "MODE2")]
+KINDS = ["Runmod file" if m == "runmod" else "cmcarc file" for m in MODES]
 
 
 def count(n, kind):
@@ -645,7 +731,6 @@ def add_plotted(e):
 
 # --- run dates ----------------------------------------------------------------
 ALL_DATES = os.environ.get("ALL_DATES") == "1"
-OUT_DIRS = [os.environ.get("OUTDIR", ""), os.environ.get("OUTDIR2", "")]
 DATE14 = re.compile(r"(?<!\d)(\d{14})(?!\d)")      # YYYYMMDDhhmmss
 DATE10 = re.compile(r"(?<!\d)(\d{10})(?!\d)")      # YYYYMMDDhh
 
@@ -686,8 +771,12 @@ def show_dates(stamps, limit=12):
 
 # --- read the experiments -------------------------------------------------
 args = sys.argv[1:]
-groups = ([args[:args.index(SEPARATOR)], args[args.index(SEPARATOR) + 1:]]
-          if SEPARATOR in args else [args])
+groups = []
+for a in args:
+    if a == SEPARATOR:
+        groups.append([])
+    else:
+        groups[-1].append(a)
 loaded = []
 for i, (src_dir, paths) in enumerate(zip(SRC_DIRS, groups)):
     per_file = load(paths)
@@ -697,11 +786,12 @@ for i, (src_dir, paths) in enumerate(zip(SRC_DIRS, groups)):
         sys.exit(1)
     roots = [src_dir, OUT_DIRS[i]]
     loaded.append([(path, rows, run_date(path, roots)) for path, rows in per_file])
-two = len(loaded) == 2
+multi = len(loaded) > 1
+both = "both" if len(loaded) == 2 else f"all {len(loaded)}"
 
-# With two experiments, keep only the dates present in both
+# With several experiments, keep only the dates present in all of them
 date_note = ""
-if two and not ALL_DATES:
+if multi and not ALL_DATES:
     dated = [[f for f in files if f[2]] for files in loaded]
     if not any(dated):
         print("Note: no YYYYMMDDhhmmss date stamp in the Runmod file or archive "
@@ -715,20 +805,21 @@ if two and not ALL_DATES:
                 for path in undated:
                     print(f"    {path}")
         date_sets = [set(f[2] for f in files) for files in dated]
-        common = date_sets[0] & date_sets[1]
+        common = set.intersection(*date_sets)
         if not common:
-            print("No date is common to both experiments; no chart.", file=sys.stderr)
+            print(f"No date is common to {both} experiments; no chart.", file=sys.stderr)
             for i, ds in enumerate(date_sets):
                 print(f"  Experiment {i + 1} dates: {show_dates(ds) or 'none'}",
                       file=sys.stderr)
             sys.exit(1)
-        print(f"Dates common to both experiments: {len(common)} "
+        print(f"Dates common to {both} experiments: {len(common)} "
               f"({show_date(min(common))} to {show_date(max(common))})")
         for i, ds in enumerate(date_sets):
             dropped = ds - common
             if dropped:
+                other = "the other experiment" if len(loaded) == 2 else "another experiment"
                 print(f"  Experiment {i + 1}: left out {len(dropped)} date(s) missing "
-                      f"from the other experiment: {show_dates(dropped)}")
+                      f"from {other}: {show_dates(dropped)}")
         print()
         loaded = [[f for f in files if f[2] in common] for files in dated]
         date_note = f"{len(common)} common date{'s' if len(common) != 1 else ''}"
@@ -761,7 +852,7 @@ label = {k: "  " * level[k] + names[k] for k in order}
 # --- text tables ------------------------------------------------------------
 width = max(len(label[k]) for k in order) + 6
 for i, e in enumerate(exps, 1):
-    head = f"Experiment {i} - " if two else ""
+    head = f"Experiment {i} - " if multi else ""
     over = "averaged over" if not MEDIAN else "median over"
     print(f"{head}{TABLE_TASK} table: wall clock time per task, {over} "
           f"{count(e['n'], e['kind'])}:")
@@ -783,7 +874,7 @@ for i, e in enumerate(exps, 1):
             stats = f"{e['avg'][k]:13.4f}  {e['std'][k]:12.4f}"
         print(f"  {tag.ljust(width)}  {stats}"
               f"  {min(e['samples'][k]):10.4f}  {max(e['samples'][k]):10.4f}{note}")
-    if two:
+    if multi:
         missing = [k for k in order if k not in e["center"]]
         if missing:
             print(f"  (not in this experiment: {', '.join(names[k] for k in missing)})")
@@ -819,12 +910,28 @@ def short(path, limit=100):
 
 ERR = dict(ecolor="#333333", elinewidth=0.9, capsize=2.5, capthick=0.9)
 LEVEL_COLORS = ["#1f4e79", "#3b6ea5", "#6c9bd2", "#a7c4e5"]
-EXP_COLORS = ["#2f6db3", "#e0812c"]          # experiment 1 blue, 2 orange
+# one colour per experiment (repeats after 10): blue, orange, green, red, ...
+EXP_COLORS = ["#2f6db3", "#e0812c", "#3a9a5b", "#c23b3b", "#8a63b8",
+              "#8c6d31", "#d16ba5", "#6b6b6b", "#b5a628", "#1fa3b3"]
+n_exp = len(exps)
 
-per_task = 0.5 if two else 0.28
-fig, ax = plt.subplots(figsize=(11, max(3.5, per_task * len(keys) + 2.0)))
-height = 0.38 if two else 0.8
-offsets = [0.2, -0.2] if two else [0.0]       # experiment 1 above experiment 2
+
+def exp_names():
+    """Short legend name per experiment: folder name, or the last two path
+    parts when folder names repeat."""
+    base = [os.path.basename(e["dir"].rstrip("/")) or e["dir"] for e in exps]
+    if len(set(base)) == len(base):
+        return base
+    return ["/".join(e["dir"].rstrip("/").split("/")[-2:]) for e in exps]
+
+
+# each task gets a band of height 0.8 shared by the experiments, 1 at the top
+band = 0.8
+height = band / n_exp
+offsets = [band / 2 - height * (i + 0.5) for i in range(n_exp)]
+per_task = 0.28 if not multi else max(0.5, 0.21 * n_exp)
+label_size = 7 if not multi else (6.5 if n_exp == 2 else 6 if n_exp <= 4 else 5.5)
+fig, ax = plt.subplots(figsize=(11, max(3.5, per_task * len(keys) + 2.0 + 0.15 * n_exp)))
 
 xmax = max((avg_of(e, k) + e["hi"].get(k, 0.0)) for e in exps for k in keys) or 1.0
 for i, (e, off) in enumerate(zip(exps, offsets)):
@@ -832,9 +939,9 @@ for i, (e, off) in enumerate(zip(exps, offsets)):
     vals = [avg_of(e, k) for k in keys]
     lows = [e["lo"].get(k, 0.0) for k in keys]
     errs = [e["hi"].get(k, 0.0) for k in keys]
-    if two:
-        colors = EXP_COLORS[i]
-        legend = f"Exp {i + 1}: {os.path.basename(e['dir']) or e['dir']} ({count(e['n'], e['kind'])})"
+    if multi:
+        colors = EXP_COLORS[i % len(EXP_COLORS)]
+        legend = f"Exp {i + 1}: {exp_names()[i]} ({count(e['n'], e['kind'])})"
     else:
         colors = [LEVEL_COLORS[min(level[k], len(LEVEL_COLORS) - 1)] for k in keys]
         legend = None
@@ -852,8 +959,7 @@ for i, (e, off) in enumerate(zip(exps, offsets)):
             text = f"{num(v)} [{num(e['q1'][k])}–{num(e['q3'][k])}]"
         else:
             text = f"{num(v)} ± {num(err, 2)}"
-        ax.text(v + err + 0.01 * xmax, y, text, va="center",
-                fontsize=6.5 if two else 7)
+        ax.text(v + err + 0.01 * xmax, y, text, va="center", fontsize=label_size)
 
 ax.set_yticks(range(len(keys)))
 # left-aligned monospace labels so the tree indentation shows
@@ -873,9 +979,12 @@ head = ("GEM OMP timings on PE #0" if FORMATS == {"omp"} else f"GEM timings on P
 title = [f"{head}, {TABLE_TASK} table: {STAT_WORD} wall clock time per task"]
 col_note = (f"{'MaxSec' if WALL_COL == 'max' else 'MinSec'} column"
             if "v529" in FORMATS else "")
-if two:
-    for i, e in enumerate(exps, 1):
-        title.append(f"Exp {i}: {short(e['dir'])} ({count(e['n'], e['kind'])})")
+if multi:
+    if n_exp <= 4:
+        for i, e in enumerate(exps, 1):
+            title.append(f"Exp {i}: {short(e['dir'])} ({count(e['n'], e['kind'])})")
+    else:
+        title.append(f"{n_exp} experiments (see legend)")
     notes = ", ".join(x for x in (top_note, date_note, col_note, err_note) if x)
 else:
     e = exps[0]
@@ -885,8 +994,8 @@ else:
 if notes:
     title.append(f"({notes})")
 ax.set_title("\n".join(title), fontsize=10)
-if two:
-    ax.legend(loc="lower right", fontsize=8, framealpha=0.9)
+if multi:
+    ax.legend(loc="lower right", fontsize=8 if n_exp <= 4 else 7, framealpha=0.9)
 ax.grid(axis="x", alpha=0.3)
 ax.set_axisbelow(True)
 fig.tight_layout()
