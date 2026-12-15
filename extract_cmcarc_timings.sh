@@ -78,6 +78,8 @@
 #               wildcard's matches in GEM's tree order); -k can be repeated.
 #               With -N or -t they are ranked by time instead.
 #   -t          sort the bars by time instead of keeping GEM's task tree order
+#   -V          vertical bars: tasks along the x axis, time on the y axis
+#               (default: horizontal bars, tasks down the y axis)
 #   -N COUNT    show only the COUNT tasks with the largest average wall clock
 #               time in the figure, largest first (implies -t; with several
 #               experiments a task ranks by the largest of its averages)
@@ -103,6 +105,7 @@ CHART=''
 SORT_BY_TIME=0
 TOP_N=''
 TASKS=''
+VERTICAL=0
 TABLE_TASK='GEMDM'
 SHOW=0
 PE_NUM=0
@@ -116,9 +119,9 @@ PYTHON="${PYTHON:-python}"
 # Line that starts each timing table (matched as plain text, anywhere in the line)
 MARKER='__________________OMP_TIMINGS ON PE #0_________________________'
 
-usage() { sed -n '3,94p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '3,96p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
-while getopts ":T:P:w:p:o:d:O:f:g:N:k:tAmsnh" opt; do
+while getopts ":T:P:w:p:o:d:O:f:g:N:k:tVAmsnh" opt; do
     case "$opt" in
         T) TABLE_TASK="$OPTARG" ;;
         P) PE_NUM="$OPTARG" ;;
@@ -130,6 +133,7 @@ while getopts ":T:P:w:p:o:d:O:f:g:N:k:tAmsnh" opt; do
         f) LIST_FILE="$OPTARG" ;;
         g) CHART="$OPTARG" ;;
         t) SORT_BY_TIME=1 ;;
+        V) VERTICAL=1 ;;
         N) TOP_N="$OPTARG" ;;
         k) TASKS="${TASKS:+$TASKS,}$OPTARG" ;;
         A) ALL_DATES=1 ;;
@@ -522,7 +526,7 @@ else
     # one line per experiment (paths cannot contain newlines)
     join_lines() { local IFS=$'\n'; printf '%s' "$*"; }
     MARKER="$MARKER" TABLE_TASK="$TABLE_TASK" SORT_BY_TIME="$SORT_BY_TIME" \
-    TOP_N="$TOP_N" TASKS="$TASKS" SHOW="$SHOW" CHART="$CHART" STAT="$STAT" \
+    TOP_N="$TOP_N" TASKS="$TASKS" VERTICAL="$VERTICAL" SHOW="$SHOW" CHART="$CHART" STAT="$STAT" \
     PE_NUM="$PE_NUM" WALL_COL="$WALL_COL" \
     EXP_COUNT="$N_EXP" EXP_SRC_LIST="$(join_lines "${EXP_SRC[@]}")" \
     EXP_OUT_LIST="$(join_lines "${EXP_OUT[@]}")" \
@@ -543,6 +547,7 @@ TOP_N = int(os.environ["TOP_N"]) if os.environ.get("TOP_N") else None
 # tasks asked for with -k (names or wildcard patterns), in the order given
 TASK_SEL = [t.strip() for t in os.environ.get("TASKS", "").split(",") if t.strip()]
 SHOW = os.environ.get("SHOW") == "1"
+VERTICAL = os.environ.get("VERTICAL") == "1"
 CHART = os.environ["CHART"]
 N_EXP = int(os.environ["EXP_COUNT"])
 
@@ -956,50 +961,88 @@ def exp_names():
     return ["/".join(e["dir"].rstrip("/").split("/")[-2:]) for e in exps]
 
 
-# each task gets a band of height 0.8 shared by the experiments, 1 at the top
-band = 0.8
-height = band / n_exp
-offsets = [band / 2 - height * (i + 0.5) for i in range(n_exp)]
-per_task = 0.28 if not multi else max(0.5, 0.21 * n_exp)
-label_size = 7 if not multi else (6.5 if n_exp == 2 else 6 if n_exp <= 4 else 5.5)
-fig, ax = plt.subplots(figsize=(11, max(3.5, per_task * len(keys) + 2.0 + 0.15 * n_exp)))
+def value_text(e, k, v, err):
+    """Label printed next to a bar."""
+    if k not in e["center"]:
+        return "n/a"
+    if e["n"] == 1:
+        return num(v)
+    if MEDIAN:
+        return f"{num(v)} [{num(e['q1'][k])}–{num(e['q3'][k])}]"
+    return f"{num(v)} ± {num(err, 2)}"
 
-xmax = max((avg_of(e, k) + e["hi"].get(k, 0.0)) for e in exps for k in keys) or 1.0
-for i, (e, off) in enumerate(zip(exps, offsets)):
-    ys = [y + off for y in range(len(keys))]
-    vals = [avg_of(e, k) for k in keys]
-    lows = [e["lo"].get(k, 0.0) for k in keys]
-    errs = [e["hi"].get(k, 0.0) for k in keys]
+
+def bar_style(i, e, ks):
+    """Colours and legend entry of experiment i's bars."""
     if multi:
-        colors = EXP_COLORS[i % len(EXP_COLORS)]
-        legend = f"Exp {i + 1}: {exp_names()[i]} ({count(e['n'], e['kind'])})"
-    else:
-        colors = [LEVEL_COLORS[min(level[k], len(LEVEL_COLORS) - 1)] for k in keys]
-        legend = None
-    # no error bars when there is a single run (they would all be zero)
-    ax.barh(ys, vals, height=height, color=colors,
-            xerr=[lows, errs] if e["n"] > 1 else None,
-            error_kw=ERR, label=legend)
-    # value labels just past the end of each error bar
-    for y, k, v, err in zip(ys, keys, vals, errs):
-        if k not in e["center"]:
-            text = "n/a"
-        elif e["n"] == 1:
-            text = num(v)
-        elif MEDIAN:
-            text = f"{num(v)} [{num(e['q1'][k])}–{num(e['q3'][k])}]"
-        else:
-            text = f"{num(v)} ± {num(err, 2)}"
-        ax.text(v + err + 0.01 * xmax, y, text, va="center", fontsize=label_size)
+        return (EXP_COLORS[i % len(EXP_COLORS)],
+                f"Exp {i + 1}: {exp_names()[i]} ({count(e['n'], e['kind'])})")
+    return [LEVEL_COLORS[min(level[k], len(LEVEL_COLORS) - 1)] for k in ks], None
 
-ax.set_yticks(range(len(keys)))
-# left-aligned monospace labels so the tree indentation shows
-ax.set_yticklabels([ylabel[k] for k in keys], fontfamily="monospace", fontsize=8,
-                   ha="left")
-ax.tick_params(axis="y", pad=4.9 * max(len(ylabel[k]) for k in keys) + 6)
-ax.set_xlim(0, xmax * 1.2)
-ax.set_ylim(-0.6, len(keys) - 0.4)
-ax.set_xlabel("Wall clock time (s)")
+
+# each task gets a band 0.8 wide shared by the experiments
+band = 0.8
+width = band / n_exp
+label_size = 7 if not multi else (6.5 if n_exp == 2 else 6 if n_exp <= 4 else 5.5)
+vmax = max((avg_of(e, k) + e["hi"].get(k, 0.0)) for e in exps for k in keys) or 1.0
+
+if not VERTICAL:
+    # horizontal bars, first task at the top, experiment 1 at the top of a band
+    offsets = [band / 2 - width * (i + 0.5) for i in range(n_exp)]
+    per_task = 0.28 if not multi else max(0.5, 0.21 * n_exp)
+    fig, ax = plt.subplots(figsize=(11, max(3.5, per_task * len(keys) + 2.0 + 0.15 * n_exp)))
+    for i, (e, off) in enumerate(zip(exps, offsets)):
+        ys = [y + off for y in range(len(keys))]
+        vals = [avg_of(e, k) for k in keys]
+        lows = [e["lo"].get(k, 0.0) for k in keys]
+        errs = [e["hi"].get(k, 0.0) for k in keys]
+        colors, legend = bar_style(i, e, keys)
+        # no error bars when there is a single run (they would all be zero)
+        ax.barh(ys, vals, height=width, color=colors,
+                xerr=[lows, errs] if e["n"] > 1 else None,
+                error_kw=ERR, label=legend)
+        # value labels just past the end of each error bar
+        for y, k, v, err in zip(ys, keys, vals, errs):
+            ax.text(v + err + 0.01 * vmax, y, value_text(e, k, v, err),
+                    va="center", fontsize=label_size)
+    ax.set_yticks(range(len(keys)))
+    # left-aligned monospace labels so the tree indentation shows
+    ax.set_yticklabels([ylabel[k] for k in keys], fontfamily="monospace", fontsize=8,
+                       ha="left")
+    ax.tick_params(axis="y", pad=4.9 * max(len(ylabel[k]) for k in keys) + 6)
+    ax.set_xlim(0, vmax * 1.2)
+    ax.set_ylim(-0.6, len(keys) - 0.4)
+    ax.set_xlabel("Wall clock time (s)")
+else:
+    # vertical bars, first task on the left, experiment 1 on the left of a band
+    xkeys = list(reversed(keys))          # keys is bottom-up for barh
+    offsets = [-band / 2 + width * (i + 0.5) for i in range(n_exp)]
+    per_task = 0.32 if not multi else max(0.55, 0.24 * n_exp)
+    longest = max(len(names[k]) + 2 * level[k] for k in xkeys)
+    fig, ax = plt.subplots(figsize=(max(8.0, per_task * len(xkeys) + 2.0),
+                                    6.0 + 0.07 * longest))
+    for i, (e, off) in enumerate(zip(exps, offsets)):
+        xs = [x + off for x in range(len(xkeys))]
+        vals = [avg_of(e, k) for k in xkeys]
+        lows = [e["lo"].get(k, 0.0) for k in xkeys]
+        errs = [e["hi"].get(k, 0.0) for k in xkeys]
+        colors, legend = bar_style(i, e, xkeys)
+        ax.bar(xs, vals, width=width, color=colors,
+               yerr=[lows, errs] if e["n"] > 1 else None,
+               error_kw=ERR, label=legend)
+        # value labels just above each error bar, reading upwards
+        for x, k, v, err in zip(xs, xkeys, vals, errs):
+            ax.text(x, v + err + 0.01 * vmax, value_text(e, k, v, err),
+                    ha="center", va="bottom", rotation=90, fontsize=label_size)
+    ax.set_xticks(range(len(xkeys)))
+    # names read upwards and hang from the axis; in tree order each nesting
+    # level starts further down (trailing spaces), like the indentation
+    xlabels = [names[k] + ("  " * level[k] if tree_order else "") for k in xkeys]
+    ax.set_xticklabels(xlabels, fontfamily="monospace", fontsize=8,
+                       rotation=90, ha="center", va="top")
+    ax.set_xlim(-0.6, len(xkeys) - 0.4)
+    ax.set_ylim(0, vmax * 1.3)            # room for the rotated value labels
+    ax.set_ylabel("Wall clock time (s)")
 
 selected = " selected" if TASK_SEL else ""
 if TOP_N is not None and len(keys) < len(pool):
@@ -1031,8 +1074,9 @@ if notes:
     title.append(f"({notes})")
 ax.set_title("\n".join(title), fontsize=10)
 if multi:
-    ax.legend(loc="lower right", fontsize=8 if n_exp <= 4 else 7, framealpha=0.9)
-ax.grid(axis="x", alpha=0.3)
+    ax.legend(loc="best" if VERTICAL else "lower right",
+              fontsize=8 if n_exp <= 4 else 7, framealpha=0.9)
+ax.grid(axis="y" if VERTICAL else "x", alpha=0.3)
 ax.set_axisbelow(True)
 fig.tight_layout()
 fig.savefig(CHART, dpi=150)
