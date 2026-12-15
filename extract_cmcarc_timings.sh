@@ -71,6 +71,12 @@
 #   -g FILE     chart image to write (default: OUTDIR/wallclock_average.png,
 #               or DIRECTORY/wallclock_average.png when DIRECTORY holds Runmod
 #               files and -o is not given)
+#   -k TASKS    show only these tasks in the figure: comma-separated task
+#               names, case-insensitive, * and ? wildcards allowed (quote
+#               them), e.g. -k 'GEMDM,DYNSTEP,PHYSTEP,PHY_STEP' or
+#               -k 'DYNSTEP,PHY*'. The bars follow the order given (each
+#               wildcard's matches in GEM's tree order); -k can be repeated.
+#               With -N or -t they are ranked by time instead.
 #   -t          sort the bars by time instead of keeping GEM's task tree order
 #   -N COUNT    show only the COUNT tasks with the largest average wall clock
 #               time in the figure, largest first (implies -t; with several
@@ -96,6 +102,7 @@ OUTDIR2=''
 CHART=''
 SORT_BY_TIME=0
 TOP_N=''
+TASKS=''
 TABLE_TASK='GEMDM'
 SHOW=0
 PE_NUM=0
@@ -109,9 +116,9 @@ PYTHON="${PYTHON:-python}"
 # Line that starts each timing table (matched as plain text, anywhere in the line)
 MARKER='__________________OMP_TIMINGS ON PE #0_________________________'
 
-usage() { sed -n '3,88p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '3,94p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
-while getopts ":T:P:w:p:o:d:O:f:g:N:tAmsnh" opt; do
+while getopts ":T:P:w:p:o:d:O:f:g:N:k:tAmsnh" opt; do
     case "$opt" in
         T) TABLE_TASK="$OPTARG" ;;
         P) PE_NUM="$OPTARG" ;;
@@ -124,6 +131,7 @@ while getopts ":T:P:w:p:o:d:O:f:g:N:tAmsnh" opt; do
         g) CHART="$OPTARG" ;;
         t) SORT_BY_TIME=1 ;;
         N) TOP_N="$OPTARG" ;;
+        k) TASKS="${TASKS:+$TASKS,}$OPTARG" ;;
         A) ALL_DATES=1 ;;
         m) STAT='median' ;;
         s) SHOW=1 ;;
@@ -514,13 +522,14 @@ else
     # one line per experiment (paths cannot contain newlines)
     join_lines() { local IFS=$'\n'; printf '%s' "$*"; }
     MARKER="$MARKER" TABLE_TASK="$TABLE_TASK" SORT_BY_TIME="$SORT_BY_TIME" \
-    TOP_N="$TOP_N" SHOW="$SHOW" CHART="$CHART" STAT="$STAT" \
+    TOP_N="$TOP_N" TASKS="$TASKS" SHOW="$SHOW" CHART="$CHART" STAT="$STAT" \
     PE_NUM="$PE_NUM" WALL_COL="$WALL_COL" \
     EXP_COUNT="$N_EXP" EXP_SRC_LIST="$(join_lines "${EXP_SRC[@]}")" \
     EXP_OUT_LIST="$(join_lines "${EXP_OUT[@]}")" \
     EXP_MODE_LIST="$(join_lines "${EXP_MODE[@]}")" ALL_DATES="$ALL_DATES" \
     "$PYTHON" - "${args[@]}" <<'PYEOF'
 import os
+import fnmatch
 import re
 import statistics
 import sys
@@ -531,6 +540,8 @@ PE_NUM = int(os.environ.get("PE_NUM", "0"))
 WALL_COL = os.environ.get("WALL_COL", "max")
 SORT_BY_TIME = os.environ.get("SORT_BY_TIME") == "1"
 TOP_N = int(os.environ["TOP_N"]) if os.environ.get("TOP_N") else None
+# tasks asked for with -k (names or wildcard patterns), in the order given
+TASK_SEL = [t.strip() for t in os.environ.get("TASKS", "").split(",") if t.strip()]
 SHOW = os.environ.get("SHOW") == "1"
 CHART = os.environ["CHART"]
 N_EXP = int(os.environ["EXP_COUNT"])
@@ -886,15 +897,35 @@ def avg_of(e, k):
     return e["center"].get(k, 0.0)
 
 rank = {k: max(avg_of(e, k) for e in exps) for k in order}
+
+# Tasks the figure may show: all of them, or those picked with -k
+pool = order
+if TASK_SEL:
+    pool, unmatched = [], []
+    for pat in TASK_SEL:
+        p = pat.upper()
+        hits = [k for k in order          # GEM tree order within one pattern
+                if fnmatch.fnmatchcase(k, p) or fnmatch.fnmatchcase(names[k].upper(), p)]
+        if not hits:
+            unmatched.append(pat)
+        pool += [k for k in hits if k not in pool]
+    if unmatched:
+        print(f"Note: -k: no task matches {', '.join(unmatched)}. Tasks available: "
+              f"{', '.join(names[k] for k in order)}", file=sys.stderr)
+    if not pool:
+        print("No task selected with -k is in the timing tables; no chart.",
+              file=sys.stderr)
+        sys.exit(1)
+
 if TOP_N is not None:
     # the TOP_N tasks with the largest mean (or median) wall clock time
-    keys = sorted(order, key=lambda k: rank[k], reverse=True)[:TOP_N]
+    keys = sorted(pool, key=lambda k: rank[k], reverse=True)[:TOP_N]
 elif SORT_BY_TIME:
-    keys = sorted(order, key=lambda k: rank[k], reverse=True)
+    keys = sorted(pool, key=lambda k: rank[k], reverse=True)
 else:
-    keys = order
-# tree indentation only makes sense in GEM's own order
-tree_order = TOP_N is None and not SORT_BY_TIME
+    keys = pool
+# tree indentation only makes sense for the whole tree in GEM's own order
+tree_order = TOP_N is None and not SORT_BY_TIME and not TASK_SEL
 ylabel = {k: (label[k] if tree_order else names[k]) for k in keys}
 keys = list(reversed(keys))           # barh draws bottom-up
 
@@ -970,8 +1001,13 @@ ax.set_xlim(0, xmax * 1.2)
 ax.set_ylim(-0.6, len(keys) - 0.4)
 ax.set_xlabel("Wall clock time (s)")
 
-top_note = (f"top {len(keys)} of {len(order)} tasks"
-            if TOP_N is not None and len(keys) < len(order) else "")
+selected = " selected" if TASK_SEL else ""
+if TOP_N is not None and len(keys) < len(pool):
+    top_note = f"top {len(keys)} of {len(pool)}{selected} tasks"
+elif TASK_SEL:
+    top_note = f"{len(keys)} selected task{'s' if len(keys) != 1 else ''}"
+else:
+    top_note = ""
 err_note = ("" if all(e["n"] == 1 for e in exps) else
             "error bars = interquartile range (25th–75th percentile)" if MEDIAN else
             "error bars = ±1 standard deviation")
