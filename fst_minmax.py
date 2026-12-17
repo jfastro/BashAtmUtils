@@ -125,8 +125,21 @@ def main():
         if args.verbose:
             print("  [file] " + msg, file=sys.stderr)
 
-    for path in list_files(args.directory, args.recursive):
+    seen = set()
+    for linkpath in list_files(args.directory, args.recursive):
         n_scanned += 1
+        # librmn may not recognize a symlink as FST, so always work on the
+        # real file. Also read each real file only once.
+        path = os.path.realpath(linkpath)
+        if not os.path.isfile(path):
+            log("%s: broken link, skipped" % linkpath)
+            continue
+        if path in seen:
+            log("%s: same file as %s, already read" % (linkpath, path))
+            continue
+        seen.add(path)
+        if linkpath != path and os.path.islink(linkpath):
+            log("%s: symlink, reading real file %s" % (linkpath, path))
         # Detect FST files. If isFST is missing or fails, try opening anyway
         # instead of silently skipping the file.
         try:
