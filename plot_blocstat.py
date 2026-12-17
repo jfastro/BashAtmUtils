@@ -18,6 +18,11 @@ Comparing listings
   plot_blocstat.py -f listings.txt -v TT1 URT1
   plot_blocstat.py -f listings.txt --diff -v TT1        # also plot minus 1st listing
 
+Printing values in the terminal
+  plot_blocstat.py out_hrdps.txt -v TT1 -p              # table + plot
+  plot_blocstat.py out_hrdps.txt -v TT1 URT1 -p --no-plot
+  plot_blocstat.py -f listings.txt -v TT1 -p --diff --no-plot   # adds differences
+
   listings.txt: one listing per line, an optional label after the path
   (separated by whitespace), blank lines and '#' comments ignored. Paths
   that are relative are taken relative to the list file. Example:
@@ -163,6 +168,40 @@ def default_label(path, all_paths):
     return path
 
 
+def fmt(v):
+    return "%13s" % "NaN" if v != v else "%13.6E" % v
+
+
+def print_table(var, ser, do_diff, use_hours, with_mean=True):
+    """Print the values of one variable at each time, one table per series."""
+    ref = ser[0]
+    ref_by_step = {r["step"]: r for r in ref["data"][var]}
+    tcol = "Hour" if use_hours else ""
+    for i, s in enumerate(ser):
+        diff = do_diff and i > 0
+        title = "BLOC STAT %s -- %s" % (var, s["label"])
+        if diff:
+            title += "   (d = minus %s)" % ref["label"]
+        print("\n" + title)
+        hdr = "%7s %8s" % ("Step", tcol)
+        hdr += "".join(" %13s" % h for h in (["Mean"] if with_mean else []) + ["Std", "Min"])
+        hdr += " %-16s %13s %-16s" % ("  Min at (i,j,k)", "Max", "  Max at (i,j,k)")
+        if diff:
+            hdr += "".join(" %13s" % h for h in (["dMean"] if with_mean else []) + ["dStd", "dMin", "dMax"])
+        print(hdr)
+        print("-" * len(hdr))
+        for r in s["data"][var]:
+            hour = "%8.2f" % (r["step"] * s["dt"] / 3600.0) if use_hours else "%8s" % ""
+            line = "%7d %s" % (r["step"], hour)
+            line += "".join(" " + fmt(r[k]) for k in (["mean"] if with_mean else []) + ["std", "min"])
+            line += "   %-14s %s   %-14s" % ("(" + r["minijk"] + ")", fmt(r["max"]), "(" + r["maxijk"] + ")")
+            if diff:
+                q = ref_by_step.get(r["step"])
+                keys = (["mean"] if with_mean else []) + ["std", "min", "max"]
+                line += "".join(" " + (fmt(r[k] - q[k]) if q else "%13s" % "-") for k in keys)
+            print(line)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("listings", nargs="*", help="GEM model listing file(s)")
@@ -183,6 +222,10 @@ def main():
                     help="do not drop repeated copies of the same output")
     ap.add_argument("--all-stats", action="store_true",
                     help="also use statistics lines printed outside BLOC STAT sections (e.g. at input)")
+    ap.add_argument("-p", "--print", dest="print_values", action="store_true",
+                    help="print the values at each time in the terminal (Mean, Std, Min, Max and "
+                    "where Min/Max occur; with --diff, differences from the first listing)")
+    ap.add_argument("--no-plot", action="store_true", help="do not make plots (use with -p or --csv)")
     ap.add_argument("--show", action="store_true", help="open an interactive window")
     a = ap.parse_args()
 
@@ -237,15 +280,18 @@ def main():
             print("\nUse -v VAR to plot.")
         return
 
-    import matplotlib
-    if not a.show:
-        matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    if a.no_plot:
+        a.show = False
+    else:
+        import matplotlib
+        if not a.show:
+            matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
 
     dts = {s["dt"] for s in series}
     use_hours = a.xaxis == "hour" and all(d and d > 0 for d in dts)
     if a.xaxis == "hour" and not use_hours:
-        print("STEP_DT not found in every listing; plotting against timestep "
+        print("STEP_DT not found in every listing; using timesteps "
               "(use --dt to set it).", file=sys.stderr)
 
     def xval(step, dt):
@@ -269,44 +315,10 @@ def main():
         if missing:
             print("%s not in: %s" % (var, ", ".join(missing)), file=sys.stderr)
 
-        ncol = 2 if do_diff else 1
-        fig, axes = plt.subplots(len(stats), ncol, figsize=(10 * (1.6 if do_diff else 1) , 2.6 * len(stats) + 1.2),
-                                 sharex=True, squeeze=False)
         ref = ser[0]
         ref_by_step = {r["step"]: r for r in ref["data"][var]}
-        for k, st in enumerate(stats):
-            ax = axes[k][0]
-            for i, s in enumerate(ser):
-                recs = s["data"][var]
-                ax.plot([xval(r["step"], s["dt"]) for r in recs], [r[st] for r in recs],
-                        styles[(i // len(colors)) % len(styles)], marker="o", ms=2.5, lw=1.5,
-                        color=colors[i % len(colors)],
-                        label=s["label"] if len(ser) > 1 else None)
-            ax.set_ylabel(labels[st])
-            if do_diff:
-                axd = axes[k][1]
-                for i, s in enumerate(ser[1:], 1):
-                    pts = [(xval(r["step"], s["dt"]), r[st] - ref_by_step[r["step"]][st])
-                           for r in s["data"][var] if r["step"] in ref_by_step]
-                    if pts:
-                        axd.plot(*zip(*pts), styles[(i // len(colors)) % len(styles)], marker="o", ms=2.5,
-                                 lw=1.5, color=colors[i % len(colors)], label=s["label"])
-                axd.axhline(0, color="black", lw=0.8)
-                axd.set_ylabel("%s − %s" % (labels[st], ref["label"]))
-            for ax_ in axes[k]:
-                ax_.grid(alpha=0.3)
-                if use_hours:
-                    ax_.axvline(0, color="grey", lw=0.8, ls=":")
-        if len(ser) > 1:
-            axes[0][0].legend(frameon=False, fontsize=9)
-        xlab = ("Forecast hour (STEP_DT = %s s)" % "/".join("%g" % d for d in sorted(dts))
-                if use_hours else "Timestep")
-        for ax_ in axes[-1]:
-            ax_.set_xlabel(xlab)
-        if do_diff:
-            axes[0][1].set_title("Difference from %s" % ref["label"], fontsize=10)
-        fig.suptitle("BLOC STAT — %s" % var, fontsize=13)
-        fig.tight_layout()
+        if a.print_values:
+            print_table(var, ser, do_diff, use_hours)
 
         safe = re.sub(r"[^A-Za-z0-9_.-]", "_", var)
         if a.output and len(a.var) == 1:
@@ -315,8 +327,48 @@ def main():
             out = "%s_%s.png" % (a.output.rsplit(".", 1)[0], safe)
         else:
             out = "blocstat_%s.png" % safe
-        fig.savefig(out, dpi=130)
-        print("Wrote", out)
+
+        if not a.no_plot:
+            ncol = 2 if do_diff else 1
+            fig, axes = plt.subplots(len(stats), ncol, figsize=(10 * (1.6 if do_diff else 1) , 2.6 * len(stats) + 1.2),
+                                     sharex=True, squeeze=False)
+            for k, st in enumerate(stats):
+                ax = axes[k][0]
+                for i, s in enumerate(ser):
+                    recs = s["data"][var]
+                    ax.plot([xval(r["step"], s["dt"]) for r in recs], [r[st] for r in recs],
+                            styles[(i // len(colors)) % len(styles)], marker="o", ms=2.5, lw=1.5,
+                            color=colors[i % len(colors)],
+                            label=s["label"] if len(ser) > 1 else None)
+                ax.set_ylabel(labels[st])
+                if do_diff:
+                    axd = axes[k][1]
+                    for i, s in enumerate(ser[1:], 1):
+                        pts = [(xval(r["step"], s["dt"]), r[st] - ref_by_step[r["step"]][st])
+                               for r in s["data"][var] if r["step"] in ref_by_step]
+                        if pts:
+                            axd.plot(*zip(*pts), styles[(i // len(colors)) % len(styles)], marker="o", ms=2.5,
+                                     lw=1.5, color=colors[i % len(colors)], label=s["label"])
+                    axd.axhline(0, color="black", lw=0.8)
+                    axd.set_ylabel("%s − %s" % (labels[st], ref["label"]))
+                for ax_ in axes[k]:
+                    ax_.grid(alpha=0.3)
+                    if use_hours:
+                        ax_.axvline(0, color="grey", lw=0.8, ls=":")
+            if len(ser) > 1:
+                axes[0][0].legend(frameon=False, fontsize=9)
+            xlab = ("Forecast hour (STEP_DT = %s s)" % "/".join("%g" % d for d in sorted(dts))
+                    if use_hours else "Timestep")
+            for ax_ in axes[-1]:
+                ax_.set_xlabel(xlab)
+            if do_diff:
+                axes[0][1].set_title("Difference from %s" % ref["label"], fontsize=10)
+            fig.suptitle("BLOC STAT — %s" % var, fontsize=13)
+            fig.tight_layout()
+
+            fig.savefig(out, dpi=130)
+            print("Wrote", out)
+
 
         if a.csv:
             cout = out.rsplit(".", 1)[0] + ".csv"
