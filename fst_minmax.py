@@ -45,6 +45,8 @@ def parse_args():
     p.add_argument("--ip3", type=int, default=-1, help="Restrict to this ip3")
     p.add_argument("--ignore", type=float, default=None,
                    help="Value to treat as missing (e.g. -999.)")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="Report what happens to each file (for troubleshooting)")
     p.add_argument("--latlon", action="store_true",
                    help="Also print lat/lon of the min and max points")
     return p.parse_args()
@@ -117,19 +119,31 @@ def main():
     gmin = None  # dict with value, path, meta, index
     gmax = None
     n_files = n_records = 0
+    n_scanned = n_fst = 0
+
+    def log(msg):
+        if args.verbose:
+            print("  [file] " + msg, file=sys.stderr)
 
     for path in list_files(args.directory, args.recursive):
+        n_scanned += 1
+        # Detect FST files. If isFST is missing or fails, try opening anyway
+        # instead of silently skipping the file.
         try:
             if not rmn.isFST(path):
+                log("%s: not recognized as FST, skipped" % path)
                 continue
-        except Exception:
-            continue
+        except Exception as e:
+            log("%s: isFST check failed (%s: %s), trying to open anyway"
+                % (path, type(e).__name__, e))
 
         try:
             funit = rmn.fstopenall(path, rmn.FST_RO)
         except Exception as e:
-            print("WARNING: cannot open %s (%s)" % (path, e), file=sys.stderr)
+            print("WARNING: cannot open %s (%s: %s)" % (path, type(e).__name__, e),
+                  file=sys.stderr)
             continue
+        n_fst += 1
 
         try:
             keys = rmn.fstinl(funit, nomvar=nomvar, typvar=args.typvar,
@@ -137,6 +151,16 @@ def main():
                               ip2=args.ip2, ip3=args.ip3)
             if keys:
                 n_files += 1
+                log("%s: %d record(s) of %s" % (path, len(keys), nomvar))
+            elif args.verbose:
+                # Show which nomvars the file does contain, to spot mismatches
+                try:
+                    allkeys = rmn.fstinl(funit)
+                    names = sorted({rmn.fstprm(k)["nomvar"].strip() for k in allkeys})
+                    log("%s: no %s matching the filters; %d record(s), nomvars: %s"
+                        % (path, nomvar, len(allkeys), " ".join(names)))
+                except Exception as e:
+                    log("%s: no %s found (could not list contents: %s)" % (path, nomvar, e))
             for key in keys:
                 rec = rmn.fstluk(key)
                 data = np.asarray(rec["d"], dtype=np.float64)
@@ -162,7 +186,13 @@ def main():
             rmn.fstcloseall(funit)
 
     if gmin is None:
-        sys.exit("No records with nomvar '%s' found in %s" % (nomvar, args.directory))
+        msg = ("No records with nomvar '%s' found in %s\n"
+               "  files scanned: %d, opened as FST: %d%s"
+               % (nomvar, args.directory, n_scanned, n_fst,
+                  "" if args.recursive else " (subdirectories not searched; use -r)"))
+        if not args.verbose:
+            msg += "\n  Rerun with -v to see what happened to each file."
+        sys.exit(msg)
 
     print("Searched %d record(s) of '%s' in %d file(s)\n" % (n_records, nomvar, n_files))
     for label, res in (("MINIMUM", gmin), ("MAXIMUM", gmax)):
