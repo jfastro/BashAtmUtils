@@ -47,20 +47,29 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 per_grid=0
 outfile=""
 nstd=""
-while getopts ":gs:o:h" opt; do
-    case $opt in
-        g) per_grid=1 ;;
-        s) nstd=$OPTARG
-           [[ $nstd =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)$ ]] || die "-s needs a number >= 0, got: $nstd" ;;
-        o) outfile=$OPTARG ;;
-        h) usage; exit 0 ;;
-        :) die "option -$OPTARG needs an argument" ;;
-        *) usage >&2; die "unknown option -$OPTARG" ;;
-    esac
+# Options may come before, between or after the other arguments
+args=()
+while [ $# -gt 0 ]; do
+    OPTIND=1
+    while getopts ":gs:o:h" opt; do
+        case $opt in
+            g) per_grid=1 ;;
+            s) nstd=$OPTARG
+               [[ $nstd =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)$ ]] || die "-s needs a number >= 0, got: $nstd" ;;
+            o) outfile=$OPTARG ;;
+            h) usage; exit 0 ;;
+            :) die "option -$OPTARG needs an argument" ;;
+            *) usage >&2; die "unknown option -$OPTARG" ;;
+        esac
+    done
+    shift $((OPTIND - 1))
+    if [ $# -gt 0 ]; then
+        args+=("$1")
+        shift
+    fi
 done
-shift $((OPTIND - 1))
-
-[ $# -ge 3 ] || { usage >&2; exit 1; }
+[ ${#args[@]} -ge 3 ] || { usage >&2; exit 1; }
+set -- "${args[@]}"
 
 dir=$1
 date=$2
