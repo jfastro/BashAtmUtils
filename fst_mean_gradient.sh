@@ -9,7 +9,7 @@
 #     dF/dy(i,j) = [F(i,j+1) - F(i,j)] / dy(i,j)      (along j)
 #
 # and print mean(|dF/dx|) and mean(|dF/dy|) over all grid points and all times
-# (both runs together, unless the date is given as YYYYMMDDZZ).
+# (both runs together, unless the date is given as YYYYMMDDZZ; one hour with -t).
 # dx and dy are great-circle distances in metres from the grid's lat/lon.
 #
 # With -s N, also list each file, variable, time and level where |dF/dx| or
@@ -23,7 +23,7 @@ set -euo pipefail
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [-g] [-s N] [-o FILE] DIR YYYYMMDD[ZZ] VAR [VAR ...]
+Usage: $(basename "$0") [-g] [-t HHH] [-s N] [-o FILE] DIR YYYYMMDD[ZZ] VAR [VAR ...]
 
   DIR        directory containing the FST files named YYYYMMDDZZ_HHH
   YYYYMMDD   date to process: all HHH of the 00 and 12 runs, taken together
@@ -31,6 +31,7 @@ Usage: $(basename "$0") [-g] [-s N] [-o FILE] DIR YYYYMMDD[ZZ] VAR [VAR ...]
   VAR        FST variable name(s), separated by spaces or commas (e.g. TT UU VV)
 
   -g         difference per grid interval (do not divide by the distance)
+  -t HHH     use only this forecast hour (e.g. 006 or 6; default: all hours)
   -s N       also list where the absolute gradient exceeds its mean by more
              than N standard deviations (the files are read twice)
   -o FILE    write the table to FILE instead of standard output
@@ -47,13 +48,16 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 per_grid=0
 outfile=""
 nstd=""
+hour=""
 # Options may come before, between or after the other arguments
 args=()
 while [ $# -gt 0 ]; do
     OPTIND=1
-    while getopts ":gs:o:h" opt; do
+    while getopts ":gt:s:o:h" opt; do
         case $opt in
             g) per_grid=1 ;;
+            t) [[ $OPTARG =~ ^[0-9]{1,3}$ ]] || die "-t needs one forecast hour HHH, got: $OPTARG"
+               hour=$(printf '%03d' "$((10#$OPTARG))") ;;
             s) nstd=$OPTARG
                [[ $nstd =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)$ ]] || die "-s needs a number >= 0, got: $nstd" ;;
             o) outfile=$OPTARG ;;
@@ -84,12 +88,17 @@ if [ ${#date} -eq 8 ]; then runs=("${date}00" "${date}12"); else runs=("$date");
 shopt -s nullglob
 files=()
 for run in "${runs[@]}"; do
-    found=("$dir/${run}"_[0-9][0-9][0-9])
+    if [ -n "$hour" ]; then
+        found=()
+        [ ! -f "$dir/${run}_$hour" ] || found=("$dir/${run}_$hour")
+    else
+        found=("$dir/${run}"_[0-9][0-9][0-9])
+    fi
     echo "Run $run: ${#found[@]} file(s)" >&2
     [ ${#found[@]} -eq 0 ] || files+=("${found[@]}")
 done
 shopt -u nullglob
-[ ${#files[@]} -gt 0 ] || die "no file named ${runs[0]}_HHH${runs[1]:+ or ${runs[1]}_HHH} in $dir"
+[ ${#files[@]} -gt 0 ] || die "no file named ${runs[0]}_${hour:-HHH}${runs[1]:+ or ${runs[1]}_${hour:-HHH}} in $dir"
 
 command -v "$python" >/dev/null || die "python interpreter not found: $python"
 
