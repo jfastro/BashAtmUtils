@@ -2,13 +2,14 @@
 #
 # fst_mean_gradient.sh - mean absolute horizontal gradient of RPN FST variables
 #
-# For every file DIR/YYYYMMDD_HHH, each variable and each vertical level, compute
+# For every file DIR/YYYYMMDDZZ_HHH (ZZ = 00 or 12), each variable and each vertical level, compute
 # the first-order (two consecutive grid points) difference along both grid axes:
 #
 #     dF/dx(i,j) = [F(i+1,j) - F(i,j)] / dx(i,j)      (along i)
 #     dF/dy(i,j) = [F(i,j+1) - F(i,j)] / dy(i,j)      (along j)
 #
-# and print mean(|dF/dx|) and mean(|dF/dy|) over all grid points and all times.
+# and print mean(|dF/dx|) and mean(|dF/dy|) over all grid points and all times
+# (both runs together, unless the date is given as YYYYMMDDZZ).
 # dx and dy are great-circle distances in metres from the grid's lat/lon.
 #
 # With -s N, also list each file, variable, time and level where |dF/dx| or
@@ -22,10 +23,11 @@ set -euo pipefail
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [-g] [-s N] [-o FILE] DIR YYYYMMDD VAR [VAR ...]
+Usage: $(basename "$0") [-g] [-s N] [-o FILE] DIR YYYYMMDD[ZZ] VAR [VAR ...]
 
-  DIR        directory containing the FST files named YYYYMMDD_HHH
-  YYYYMMDD   date to process (all HHH found are used)
+  DIR        directory containing the FST files named YYYYMMDDZZ_HHH
+  YYYYMMDD   date to process: all HHH of the 00 and 12 runs, taken together
+  YYYYMMDDZZ same, for one run only (ZZ = 00 or 12)
   VAR        FST variable name(s), separated by spaces or commas (e.g. TT UU VV)
 
   -g         difference per grid interval (do not divide by the distance)
@@ -67,15 +69,20 @@ vars=$(printf '%s,' "$@" | tr -s ', ' ',')
 python=${PYTHON:-python3}
 
 [ -d "$dir" ] || die "no such directory: $dir"
-[[ $date =~ ^[0-9]{8}$ ]] || die "date must be YYYYMMDD, got: $date"
+[[ $date =~ ^[0-9]{8}(00|12)?$ ]] || die "date must be YYYYMMDD, YYYYMMDD00 or YYYYMMDD12, got: $date"
+if [ ${#date} -eq 8 ]; then runs=("${date}00" "${date}12"); else runs=("$date"); fi
 
 shopt -s nullglob
-files=("$dir/${date}"_[0-9][0-9][0-9])
+files=()
+for run in "${runs[@]}"; do
+    found=("$dir/${run}"_[0-9][0-9][0-9])
+    echo "Run $run: ${#found[@]} file(s)" >&2
+    [ ${#found[@]} -eq 0 ] || files+=("${found[@]}")
+done
 shopt -u nullglob
-[ ${#files[@]} -gt 0 ] || die "no file named ${date}_HHH in $dir"
+[ ${#files[@]} -gt 0 ] || die "no file named ${runs[0]}_HHH${runs[1]:+ or ${runs[1]}_HHH} in $dir"
 
 command -v "$python" >/dev/null || die "python interpreter not found: $python"
-echo "Processing ${#files[@]} file(s) for $date" >&2
 
 run() {
     "$python" -W ignore - "$per_grid" "$nstd" "$vars" "${files[@]}" <<'PYTHON_CODE'
@@ -248,8 +255,8 @@ if nstd is not None:
     table.write("\n# exceedances: absolute gradient > mean + %g std\n" % nstd)
     table.write("# npts = points above the threshold; max, nstd, i, j, lat, lon describe"
                 " the largest one\n")
-    table.write("%-4s %14s %-4s %4s %-14s %-5s %8s %13s %8s %6s %6s %8s %8s  %s\n"
-                % ("#var", "level", "kind", "HHH", "valid_UTC", "comp", "npts", "max",
+    table.write("%-4s %14s %-4s %2s %4s %-14s %-5s %8s %13s %8s %6s %6s %8s %8s  %s\n"
+                % ("#var", "level", "kind", "ZZ", "HHH", "valid_UTC", "comp", "npts", "max",
                    "nstd", "i", "j", "lat", "lon", "file"))
     nlines = 0
     for path, level, rec, (_, _, lat, lon), grads in abs_gradients(False):
@@ -260,8 +267,8 @@ if nstd is not None:
                 continue
             i, j = np.unravel_index(np.nanargmax(grad), grad.shape)
             day, hms = rmn.newdate(rmn.NEWDATE_STAMP2PRINT, rec["datev"])[:2]
-            table.write("%s %4s %08d%06d %-5s %8d %13.6e %8.2f %6d %6d %8.3f %8.3f  %s\n"
-                        % (level_text(level), path[-3:], day, hms // 100, comp, npts,
+            table.write("%s %2s %4s %08d%06d %-5s %8d %13.6e %8.2f %6d %6d %8.3f %8.3f  %s\n"
+                        % (level_text(level), path[-6:-4], path[-3:], day, hms // 100, comp, npts,
                            grad[i, j], (grad[i, j] - mean) / std if std > 0 else np.inf,
                            i + 1, j + 1, lat[i, j], lon[i, j], path))
             nlines += 1
